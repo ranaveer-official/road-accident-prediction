@@ -664,52 +664,87 @@ HISTORICAL_HOTSPOTS = INDIA_HOTSPOTS + US_HOTSPOTS
 
 
 import datetime
+from urllib.parse import urlparse, unquote
 import mysql.connector
 from mysql.connector import Error as MySQLError
 
-# ─── MySQL Configuration ───────────────────────────────────────────────────────
-MYSQL_CONFIG = {
-    "host": os.getenv("MYSQL_HOST", "127.0.0.1"),
-    "port": int(os.getenv("MYSQL_PORT", "3306")),
-    "user": os.getenv("MYSQL_USER", "root"),
-    "password": os.getenv("MYSQL_PASSWORD", "Rana@123"),
-    "database": os.getenv("MYSQL_DATABASE", "accident_db"),
-    "autocommit": True,
-    "connection_timeout": 5,
-}
 
+# ─── MySQL Configuration ───────────────────────────────────────────────────────
+def _build_mysql_config() -> dict:
+    """Build MySQL config from MYSQL_URL / DATABASE_URL or individual MYSQL_* env vars."""
+    db_url = os.getenv("MYSQL_URL") or os.getenv("DATABASE_URL")
+    if db_url and db_url.startswith("mysql"):
+        parsed = urlparse(db_url)
+        return {
+            "host": parsed.hostname or "127.0.0.1",
+            "port": parsed.port or 3306,
+            "user": unquote(parsed.username or "root"),
+            "password": unquote(parsed.password or ""),
+            "database": (parsed.path or "/accident_db").lstrip("/") or "accident_db",
+            "autocommit": True,
+            "connection_timeout": 8,
+        }
+
+    return {
+        "host": os.getenv("MYSQL_HOST", "127.0.0.1"),
+        "port": int(os.getenv("MYSQL_PORT", "3306")),
+        "user": os.getenv("MYSQL_USER", "root"),
+        "password": os.getenv("MYSQL_PASSWORD", "Rana@123"),
+        "database": os.getenv("MYSQL_DATABASE", "accident_db"),
+        "autocommit": True,
+        "connection_timeout": 8,
+    }
+
+
+MYSQL_CONFIG = _build_mysql_config()
 _MYSQL_SCHEMA_READY = False
+
+_CREATE_TABLE_SQL = """
+    CREATE TABLE IF NOT EXISTS officer_alerts (
+        id          INT AUTO_INCREMENT PRIMARY KEY,
+        alert_code  VARCHAR(30)  NOT NULL UNIQUE,
+        location    VARCHAR(500) NOT NULL,
+        severity    VARCHAR(50)  NOT NULL DEFAULT 'Critical',
+        sender      VARCHAR(150) NOT NULL DEFAULT 'Citizen',
+        message     TEXT         NOT NULL,
+        status      VARCHAR(50)  NOT NULL DEFAULT 'Active',
+        created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+"""
 
 
 def ensure_mysql_ready():
-    """Ensure the accident_db database and officer_alerts table exist in MySQL."""
+    """Ensure the target MySQL database (if permitted) and officer_alerts table exist."""
     global _MYSQL_SCHEMA_READY
-    server_config = {k: v for k, v in MYSQL_CONFIG.items() if k != "database"}
-    conn = mysql.connector.connect(**server_config)
     try:
-        cur = conn.cursor()
-        db_name = MYSQL_CONFIG["database"]
-        cur.execute(
-            f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
-            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
-        )
-        cur.execute(f"USE `{db_name}`;")
-        cur.execute("""
-            CREATE TABLE IF NOT EXISTS officer_alerts (
-                id          INT AUTO_INCREMENT PRIMARY KEY,
-                alert_code  VARCHAR(30)  NOT NULL UNIQUE,
-                location    VARCHAR(500) NOT NULL,
-                severity    VARCHAR(50)  NOT NULL DEFAULT 'Critical',
-                sender      VARCHAR(150) NOT NULL DEFAULT 'Citizen',
-                message     TEXT         NOT NULL,
-                status      VARCHAR(50)  NOT NULL DEFAULT 'Active',
-                created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
-            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
-        """)
-        conn.commit()
-        _MYSQL_SCHEMA_READY = True
-    finally:
-        conn.close()
+        # Connect directly to configured database first (works on restricted cloud DBs)
+        conn = mysql.connector.connect(**MYSQL_CONFIG)
+        try:
+            cur = conn.cursor()
+            cur.execute(_CREATE_TABLE_SQL)
+            conn.commit()
+            _MYSQL_SCHEMA_READY = True
+        finally:
+            conn.close()
+    except MySQLError as exc:
+        if exc.errno != 1049:  # Not "Unknown database"
+            raise
+        # Database does not exist yet: connect to server and create it
+        server_config = {k: v for k, v in MYSQL_CONFIG.items() if k != "database"}
+        conn = mysql.connector.connect(**server_config)
+        try:
+            cur = conn.cursor()
+            db_name = MYSQL_CONFIG["database"]
+            cur.execute(
+                f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+                "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+            )
+            cur.execute(f"USE `{db_name}`;")
+            cur.execute(_CREATE_TABLE_SQL)
+            conn.commit()
+            _MYSQL_SCHEMA_READY = True
+        finally:
+            conn.close()
 
 
 def get_mysql_connection():
