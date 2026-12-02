@@ -906,7 +906,7 @@
       </button>
       <button class="tab-button" data-tab="alertsPanel">
         <span>🚨</span> Alerts for Officers
-        <span class="tab-badge" id="tabAlertCount">3</span>
+        <span class="tab-badge" id="tabAlertCount">0</span>
       </button>
     </div>
 
@@ -958,7 +958,7 @@
                 </label>
 
                 <label for="alertSenderInput">Sender Name / Identification
-                  <input type="text" id="alertSenderInput" placeholder="e.g. Citizen / Highway Commuter">
+                  <input type="text" id="alertSenderInput" placeholder="e.g. Citizen / Highway Commuter" required>
                 </label>
               </div>
 
@@ -984,9 +984,10 @@
                 <p class="help-text" style="font-size: 12.5px;">Live feed for police officers to review and respond to incoming citizen hazard reports.</p>
               </div>
             </div>
-            <div style="display:flex; gap:8px;">
+            <div style="display:flex; gap:8px; align-items:center;">
+              <span id="mysqlStatusTag" style="font-size:11px; padding:4px 8px; border-radius:999px; background:rgba(16,185,129,0.12); color:#34d399; border:1px solid rgba(16,185,129,0.28);">🗄️ MySQL</span>
               <button type="button" id="refreshAlertsBtn" class="btn btn-quiet btn-xs">🔄 Refresh Feed</button>
-              <button type="button" id="clearAlertsBtn" class="btn btn-quiet btn-xs">Clear Demo</button>
+              <button type="button" id="clearAlertsBtn" class="btn btn-quiet btn-xs">🧹 Clear Resolved</button>
             </div>
           </div>
 
@@ -1252,6 +1253,8 @@
         document.getElementById("manualFormMount").appendChild(form);
       } else if (tabId === "locationPanel") {
         document.getElementById("locationFormMount").appendChild(form);
+      } else if (tabId === "alertsPanel") {
+        loadAlertsFromDB();
       }
 
       if (destinationMap && (tabId === "manualPanel" || tabId === "locationPanel")) {
@@ -1829,84 +1832,70 @@
     });
 
     /* =================================================================
-       REQUIREMENT 4: ALERTS FOR OFFICERS (SEND ALERTS & POLICE FEED)
+       REQUIREMENT 4: ALERTS FOR OFFICERS — DATA COMES FROM MySQL VIA API
+       No hardcoded data. No localStorage. All reads & writes go through
+       the FastAPI backend which persists to MySQL officer_alerts table.
        ================================================================= */
-    let officerAlerts = [
-      {
-        id: "ALT-101",
-        location: "Navale Bridge, Mumbai-Bengaluru Highway, Pune",
-        message: "Multi-vehicle collision on steep slope blocking two lanes. Ambulance and tow truck requested.",
-        severity: "Critical",
-        sender: "Patrol Officer / Citizen",
-        timestamp: "Today, 10:15 AM",
-        status: "Active"
-      },
-      {
-        id: "ALT-102",
-        location: "Mukarba Chowk, Outer Ring Road, Delhi",
-        message: "Freight truck barrier contact near NH-44 merge. Slow traffic building up, traffic diversion needed.",
-        severity: "High",
-        sender: "Highway Commuter",
-        timestamp: "Today, 09:40 AM",
-        status: "Dispatched"
-      },
-      {
-        id: "ALT-103",
-        location: "Silk Board Junction, Hosur Road, Bengaluru",
-        message: "Two-car rear end fender bender before flyover entrance. Vehicles moved to shoulder.",
-        severity: "Moderate",
-        sender: "Traffic Observer",
-        timestamp: "Today, 08:55 AM",
-        status: "Resolved"
-      }
-    ];
 
-    // Load persisted alerts
-    try {
-      const saved = localStorage.getItem("officer_alerts_store");
-      if (saved) officerAlerts = JSON.parse(saved);
-    } catch (_) {}
+    // Runtime cache (populated strictly from MySQL API, never from localStorage or hardcoded arrays)
+    let officerAlerts = [];
 
-    function saveAlertsLocally() {
-      try {
-        localStorage.setItem("officer_alerts_store", JSON.stringify(officerAlerts));
-      } catch (_) {}
+    function escapeHtml(text) {
+      return String(text ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }
 
-    function renderOfficerAlertsFeed() {
+    function renderOfficerAlertsFeed(alerts) {
+      officerAlerts = Array.isArray(alerts) ? alerts : [];
       const feed = document.getElementById("officerAlertsFeed");
       feed.innerHTML = "";
 
       const activeCount = officerAlerts.filter(a => a.status === "Active").length;
-      document.getElementById("tabAlertCount").textContent = activeCount;
+      document.getElementById("tabAlertCount").textContent = activeCount || 0;
 
       if (!officerAlerts.length) {
-        feed.innerHTML = `<div style="text-align:center; padding:30px; color:#94a3b8;">No alerts registered yet. All sectors clear.</div>`;
+        feed.innerHTML = `<div style="text-align:center;padding:30px;color:#94a3b8;">No alerts in MySQL database yet. All sectors clear.</div>`;
         return;
       }
 
-      officerAlerts.forEach((alert, idx) => {
+      officerAlerts.forEach(alert => {
         const item = document.createElement("div");
-        const sevClass = alert.severity === "Critical" ? "critical-alert" : (alert.severity === "High" ? "high-alert" : "moderate-alert");
-        const statusClass = alert.status === "Active" ? "status-active" : (alert.status === "Dispatched" ? "status-dispatched" : "status-resolved");
+        const sevClass = alert.severity === "Critical" ? "critical-alert"
+                       : alert.severity === "High"     ? "high-alert"
+                       :                                  "moderate-alert";
+        const statusClass = alert.status === "Active"      ? "status-active"
+                          : alert.status === "Dispatched"  ? "status-dispatched"
+                          :                                   "status-resolved";
+        const alertId = alert.id || "";
+        const safeId = escapeHtml(alertId);
 
         item.className = `alert-card-item ${sevClass}`;
         item.innerHTML = `
           <div class="alert-item-header">
-            <span class="alert-item-loc">📍 ${alert.location}</span>
-            <span class="alert-item-time">${alert.timestamp || "Just now"}</span>
+            <span class="alert-item-loc">📍 ${escapeHtml(alert.location)}</span>
+            <span class="alert-item-time">${escapeHtml(alert.timestamp || "Just now")}</span>
           </div>
           <div class="alert-item-body">
-            <strong>${alert.severity} Hazard:</strong> ${alert.message}
+            <strong>${escapeHtml(alert.severity)} Hazard:</strong> ${escapeHtml(alert.message)}
           </div>
           <div class="alert-item-footer">
-            <div style="font-size:12px; color:#94a3b8;">
-              Reported by: <strong>${alert.sender || "Citizen"}</strong> &bull; Status: <span class="alert-status-badge ${statusClass}">${alert.status}</span>
+            <div style="font-size:12px;color:#94a3b8;">
+              Reported by: <strong>${escapeHtml(alert.sender || "Citizen")}</strong>
+              &bull; ID: <code>${safeId}</code>
+              &bull; Status: <span class="alert-status-badge ${statusClass}">${escapeHtml(alert.status)}</span>
             </div>
             <div class="officer-btn-group">
-              ${alert.status !== "Dispatched" && alert.status !== "Resolved" ? `<button class="btn btn-primary btn-xs" onclick="updateAlertStatus(${idx}, 'Dispatched')">🚔 Dispatch Officer</button>` : ''}
-              ${alert.status !== "Resolved" ? `<button class="btn btn-quiet btn-xs" onclick="updateAlertStatus(${idx}, 'Resolved')">✅ Mark Resolved</button>` : ''}
-              <button class="btn btn-quiet btn-xs" onclick="locateAlertOnMap('${encodeURIComponent(alert.location)}')">🗺️ View</button>
+              ${alert.status !== "Dispatched" && alert.status !== "Resolved"
+                ? `<button class="btn btn-primary btn-xs" onclick="updateAlertStatusDB('${safeId}','Dispatched')">🚔 Dispatch Officer</button>`
+                : ""}
+              ${alert.status !== "Resolved"
+                ? `<button class="btn btn-quiet btn-xs" onclick="updateAlertStatusDB('${safeId}','Resolved')">✅ Mark Resolved</button>`
+                : ""}
+              <button class="btn btn-quiet btn-xs" onclick="locateAlertOnMap('${encodeURIComponent(alert.location || '')}')">🗺️ View</button>
             </div>
           </div>
         `;
@@ -1914,11 +1903,61 @@
       });
     }
 
-    window.updateAlertStatus = function(idx, newStatus) {
-      if (officerAlerts[idx]) {
-        officerAlerts[idx].status = newStatus;
-        saveAlertsLocally();
-        renderOfficerAlertsFeed();
+    // Fetch all alerts from MySQL (via backend GET /api/alerts)
+    async function loadAlertsFromDB() {
+      const feed = document.getElementById("officerAlertsFeed");
+      const dbTag = document.getElementById("mysqlStatusTag");
+      feed.innerHTML = `<div style="text-align:center;padding:20px;color:#94a3b8;">⏳ Loading alerts from MySQL database…</div>`;
+      try {
+        const resp = await fetch(`${API_BASE}/api/alerts`);
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          if (dbTag) {
+            dbTag.textContent = "⚠️ MySQL Offline";
+            dbTag.style.color = "#ef4444";
+            dbTag.style.background = "rgba(239,68,68,0.12)";
+            dbTag.style.borderColor = "rgba(239,68,68,0.28)";
+          }
+          feed.innerHTML = `<div style="text-align:center;padding:20px;color:#ef4444;">
+            ⚠️ Database error: ${escapeHtml(err.detail || resp.statusText)}<br>
+            <small>Ensure MySQL is running and credentials in backend/app.py are correct.</small>
+          </div>`;
+          return;
+        }
+        const data = await resp.json();
+        if (dbTag) {
+          dbTag.textContent = `🗄️ MySQL (${data.count ?? 0})`;
+          dbTag.style.color = "#34d399";
+          dbTag.style.background = "rgba(16,185,129,0.12)";
+          dbTag.style.borderColor = "rgba(16,185,129,0.28)";
+        }
+        renderOfficerAlertsFeed(data.alerts || []);
+      } catch (err) {
+        if (dbTag) {
+          dbTag.textContent = "❌ Backend Offline";
+          dbTag.style.color = "#ef4444";
+        }
+        feed.innerHTML = `<div style="text-align:center;padding:20px;color:#ef4444;">
+          ❌ Cannot reach backend: ${escapeHtml(err.message)}<br>
+          <small>Start the FastAPI server: <code>python -m uvicorn backend.app:app --reload</code></small>
+        </div>`;
+      }
+    }
+
+    // Update status in MySQL via PATCH /api/alerts/{id}
+    window.updateAlertStatusDB = async function(alertId, newStatus) {
+      if (!alertId) return;
+      try {
+        const resp = await fetch(`${API_BASE}/api/alerts/${encodeURIComponent(alertId)}`, {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ status: newStatus })
+        });
+        if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || "Update failed");
+        // Reload the feed from DB to reflect the saved change
+        await loadAlertsFromDB();
+      } catch (err) {
+        alert("Could not update status in database: " + err.message);
       }
     };
 
@@ -1933,7 +1972,7 @@
       }
     };
 
-    // Use current map point in alert form
+    // "Use Map Place" shortcut
     document.getElementById("useCurrentLocationForAlert").addEventListener("click", () => {
       const dest = destinationCoords();
       const st = startCoords();
@@ -1947,67 +1986,64 @@
       }
     });
 
-    // Handle Alert Form Submission (Field 1)
+    // Handle Alert Form Submission → POST to MySQL via backend
     document.getElementById("officerAlertForm").addEventListener("submit", async event => {
       event.preventDefault();
-      const loc = document.getElementById("alertLocationInput").value.trim();
-      const msg = document.getElementById("alertMessageInput").value.trim();
-      const sev = document.getElementById("alertSeveritySelect").value;
+      const loc    = document.getElementById("alertLocationInput").value.trim();
+      const msg    = document.getElementById("alertMessageInput").value.trim();
+      const sev    = document.getElementById("alertSeveritySelect").value;
       const sender = document.getElementById("alertSenderInput").value.trim() || "Citizen / Commuter";
       const statusEl = document.getElementById("alertDispatchStatus");
 
-      const newAlert = {
-        id: `ALT-${Date.now().toString().slice(-4)}`,
-        location: loc,
-        message: msg,
-        severity: sev,
-        sender: sender,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        status: "Active"
-      };
+      const submitBtn = event.submitter;
+      const origText = submitBtn ? submitBtn.innerHTML : null;
+      if (submitBtn) { submitBtn.disabled = true; submitBtn.innerHTML = "⏳ Saving…"; }
 
-      officerAlerts.unshift(newAlert);
-      saveAlertsLocally();
-      renderOfficerAlertsFeed();
-
-      // Attempt to dispatch to backend API as well
       try {
-        fetch(`${API_BASE}/api/alerts`, {
+        const resp = await fetch(`${API_BASE}/api/alerts`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(newAlert)
-        }).catch(() => {});
-      } catch (_) {}
+          body: JSON.stringify({ location: loc, message: msg, severity: sev, sender })
+        });
+        const result = await resp.json();
+        if (!resp.ok) throw new Error(result.detail || "Save failed");
 
-      document.getElementById("alertLocationInput").value = "";
-      document.getElementById("alertMessageInput").value = "";
-      statusEl.textContent = "✅ Alert successfully dispatched to police officers live monitor!";
-      setTimeout(() => { statusEl.textContent = ""; }, 4000);
-    });
+        document.getElementById("alertLocationInput").value = "";
+        document.getElementById("alertSenderInput").value = "";
+        document.getElementById("alertMessageInput").value = "";
+        statusEl.style.color = "#34d399";
+        statusEl.textContent = `✅ Alert ${result.alert?.id || ""} stored in MySQL and loaded below!`;
+        setTimeout(() => { statusEl.textContent = ""; }, 5000);
 
-    document.getElementById("refreshAlertsBtn").addEventListener("click", async () => {
-      try {
-        const resp = await fetch(`${API_BASE}/api/alerts`);
-        if (resp.ok) {
-          const data = await resp.json();
-          if (data.alerts && Array.isArray(data.alerts)) {
-            officerAlerts = data.alerts;
-            saveAlertsLocally();
-          }
-        }
-      } catch (_) {}
-      renderOfficerAlertsFeed();
-    });
+        // Reload the feed straight from MySQL
+        await loadAlertsFromDB();
 
-    document.getElementById("clearAlertsBtn").addEventListener("click", () => {
-      if (confirm("Clear local officer alerts log?")) {
-        officerAlerts = [];
-        saveAlertsLocally();
-        renderOfficerAlertsFeed();
+      } catch (err) {
+        statusEl.style.color = "#ef4444";
+        statusEl.textContent = "❌ " + err.message;
+        setTimeout(() => { statusEl.style.color = ""; statusEl.textContent = ""; }, 6000);
+      } finally {
+        if (submitBtn) { submitBtn.disabled = false; submitBtn.innerHTML = origText; }
       }
     });
 
-    renderOfficerAlertsFeed();
+    // Refresh button → reload from MySQL
+    document.getElementById("refreshAlertsBtn").addEventListener("click", loadAlertsFromDB);
+
+    // Clear Resolved button → delete resolved alerts from MySQL
+    document.getElementById("clearAlertsBtn").addEventListener("click", async () => {
+      if (!confirm("Delete all Resolved alerts from MySQL database?")) return;
+      try {
+        const resp = await fetch(`${API_BASE}/api/alerts/resolved`, { method: "DELETE" });
+        if (!resp.ok) throw new Error((await resp.json().catch(() => ({}))).detail || "Delete failed");
+        await loadAlertsFromDB();
+      } catch (err) {
+        alert("Could not clear resolved alerts in MySQL: " + err.message);
+      }
+    });
+
+    // Initial load from MySQL on page load
+    loadAlertsFromDB();
 
     /* =================================================================
        PREDICTION SUBMISSION (With Auto-Fetched Weather & Real-Time)

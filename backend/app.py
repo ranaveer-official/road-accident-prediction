@@ -663,71 +663,195 @@ US_HOTSPOTS = [
 HISTORICAL_HOTSPOTS = INDIA_HOTSPOTS + US_HOTSPOTS
 
 
+import datetime
+import mysql.connector
+from mysql.connector import Error as MySQLError
+
+# ─── MySQL Configuration ───────────────────────────────────────────────────────
+MYSQL_CONFIG = {
+    "host": os.getenv("MYSQL_HOST", "127.0.0.1"),
+    "port": int(os.getenv("MYSQL_PORT", "3306")),
+    "user": os.getenv("MYSQL_USER", "root"),
+    "password": os.getenv("MYSQL_PASSWORD", "Rana@123"),
+    "database": os.getenv("MYSQL_DATABASE", "accident_db"),
+    "autocommit": True,
+    "connection_timeout": 5,
+}
+
+_MYSQL_SCHEMA_READY = False
+
+
+def ensure_mysql_ready():
+    """Ensure the accident_db database and officer_alerts table exist in MySQL."""
+    global _MYSQL_SCHEMA_READY
+    server_config = {k: v for k, v in MYSQL_CONFIG.items() if k != "database"}
+    conn = mysql.connector.connect(**server_config)
+    try:
+        cur = conn.cursor()
+        db_name = MYSQL_CONFIG["database"]
+        cur.execute(
+            f"CREATE DATABASE IF NOT EXISTS `{db_name}` "
+            "CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;"
+        )
+        cur.execute(f"USE `{db_name}`;")
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS officer_alerts (
+                id          INT AUTO_INCREMENT PRIMARY KEY,
+                alert_code  VARCHAR(30)  NOT NULL UNIQUE,
+                location    VARCHAR(500) NOT NULL,
+                severity    VARCHAR(50)  NOT NULL DEFAULT 'Critical',
+                sender      VARCHAR(150) NOT NULL DEFAULT 'Citizen',
+                message     TEXT         NOT NULL,
+                status      VARCHAR(50)  NOT NULL DEFAULT 'Active',
+                created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+        """)
+        conn.commit()
+        _MYSQL_SCHEMA_READY = True
+    finally:
+        conn.close()
+
+
+def get_mysql_connection():
+    """Return a live MySQL connection to accident_db, initializing schema if needed."""
+    if not _MYSQL_SCHEMA_READY:
+        ensure_mysql_ready()
+    try:
+        return mysql.connector.connect(**MYSQL_CONFIG)
+    except MySQLError as exc:
+        if exc.errno == 1049:  # Unknown database
+            ensure_mysql_ready()
+            return mysql.connector.connect(**MYSQL_CONFIG)
+        raise
+
+
+try:
+    ensure_mysql_ready()
+    print(f"[DB] Connected to MySQL ({MYSQL_CONFIG['host']}:{MYSQL_CONFIG['port']}/{MYSQL_CONFIG['database']}.officer_alerts)")
+except Exception as exc:
+    print(f"[DB] MySQL startup notice (will retry on request): {exc}")
+
+
 class OfficerAlert(BaseModel):
     id: Optional[str] = None
-    location: str = Field(..., description="Location name or landmark")
-    message: str = Field(..., description="Alert message details")
-    severity: str = Field(default="Critical", description="Severity level")
-    sender: Optional[str] = Field(default="Citizen", description="Sender role or name")
-    timestamp: Optional[str] = Field(default=None, description="Formatted time")
+    location: str = Field(..., min_length=1, description="Location name or landmark")
+    severity: str = Field(default="Critical", description="Alert severity level")
+    sender: Optional[str] = Field(default="Citizen", description="Sender name / identification")
+    message: str = Field(..., min_length=1, description="Alert message / emergency details")
+    timestamp: Optional[str] = Field(default=None, description="Formatted time (auto)")
     status: str = Field(default="Active", description="Alert resolution status")
-
-
-OFFICER_ALERTS = [
-    {
-        "id": "ALT-101",
-        "location": "Navale Bridge, Mumbai-Bengaluru Highway, Pune",
-        "message": "Multi-vehicle collision on steep slope blocking two lanes. Ambulance and tow truck requested.",
-        "severity": "Critical",
-        "sender": "Highway Patrol / Citizen",
-        "timestamp": "Today, 10:15 AM",
-        "status": "Active"
-    },
-    {
-        "id": "ALT-102",
-        "location": "Mukarba Chowk, Outer Ring Road, Delhi",
-        "message": "Freight truck barrier contact near NH-44 merge. Slow congestion building, traffic diversion needed.",
-        "severity": "High",
-        "sender": "Commuter Alert",
-        "timestamp": "Today, 09:40 AM",
-        "status": "Dispatched"
-    },
-    {
-        "id": "ALT-103",
-        "location": "Silk Board Junction, Hosur Road, Bengaluru",
-        "message": "Two-car rear end fender bender before flyover entrance. Vehicles moved to shoulder.",
-        "severity": "Moderate",
-        "sender": "Traffic Monitor",
-        "timestamp": "Today, 08:55 AM",
-        "status": "Resolved"
-    }
-]
 
 
 @app.get("/api/alerts")
 def get_officer_alerts():
-    """Retrieve police officer emergency alerts sent by users/commuters."""
-    return {
-        "status": "success",
-        "count": len(OFFICER_ALERTS),
-        "alerts": OFFICER_ALERTS
-    }
+    """Retrieve all officer alerts directly from MySQL, newest first."""
+    conn = None
+    try:
+        conn = get_mysql_connection()
+        cur = conn.cursor(dictionary=True)
+        cur.execute("""
+            SELECT alert_code AS id,
+                   location,
+                   severity,
+                   sender,
+                   message,
+                   status,
+                   DATE_FORMAT(created_at, '%d %b, %h:%i %p') AS timestamp
+            FROM officer_alerts
+            ORDER BY created_at DESC, id DESC
+        """)
+        rows = cur.fetchall()
+        return {"status": "success", "db": "MySQL", "count": len(rows), "alerts": rows}
+    except MySQLError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"MySQL database unavailable ({exc.msg}). Ensure MySQL is running and credentials in backend/app.py are correct."
+        )
+    finally:
+        if conn and conn.is_connected():
+            conn.close()
 
 
 @app.post("/api/alerts")
 def submit_officer_alert(alert: OfficerAlert):
-    """Submit a manual incident alert from citizens or patrol for police officers to view."""
-    import datetime
-    new_item = alert.model_dump()
-    new_item["id"] = f"ALT-{len(OFFICER_ALERTS) + 101}"
-    if not new_item.get("timestamp"):
-        new_item["timestamp"] = datetime.datetime.now().strftime("%d %b, %I:%M %p")
-    OFFICER_ALERTS.insert(0, new_item)
-    return {
-        "status": "success",
-        "message": "Alert dispatched to officers feed",
-        "alert": new_item
-    }
+    """Store the 4 alert fields directly into MySQL and return the saved record from MySQL."""
+    conn = None
+    try:
+        conn = get_mysql_connection()
+        cur = conn.cursor(dictionary=True)
+        code = f"ALT-{int(datetime.datetime.now().timestamp() * 1000) % 1000000}"
+        sender_val = (alert.sender or "").strip() or "Citizen"
+        cur.execute("""
+            INSERT INTO officer_alerts (alert_code, location, severity, sender, message, status)
+            VALUES (%s, %s, %s, %s, %s, 'Active')
+        """, (code, alert.location.strip(), alert.severity.strip(), sender_val, alert.message.strip()))
+        conn.commit()
+        new_id = cur.lastrowid
+        cur.execute("""
+            SELECT alert_code AS id,
+                   location,
+                   severity,
+                   sender,
+                   message,
+                   status,
+                   DATE_FORMAT(created_at, '%d %b, %h:%i %p') AS timestamp
+            FROM officer_alerts
+            WHERE id = %s
+        """, (new_id,))
+        saved = cur.fetchone()
+        return {
+            "status": "success",
+            "db": "MySQL",
+            "message": "Alert stored in MySQL",
+            "alert": saved
+        }
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"MySQL insert failed ({exc.msg}).")
+    finally:
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.patch("/api/alerts/{alert_code}")
+def update_alert_status(alert_code: str, payload: dict):
+    """Update alert status (Dispatched / Resolved) directly in MySQL."""
+    new_status = payload.get("status", "Active")
+    conn = None
+    try:
+        conn = get_mysql_connection()
+        cur = conn.cursor()
+        cur.execute(
+            "UPDATE officer_alerts SET status = %s WHERE alert_code = %s",
+            (new_status, alert_code)
+        )
+        conn.commit()
+        if cur.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Alert not found in MySQL")
+        return {"status": "success", "db": "MySQL", "alert_code": alert_code, "new_status": new_status}
+    except HTTPException:
+        raise
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"MySQL update failed ({exc.msg}).")
+    finally:
+        if conn and conn.is_connected():
+            conn.close()
+
+
+@app.delete("/api/alerts/resolved")
+def delete_resolved_alerts():
+    """Remove alerts marked as Resolved from MySQL."""
+    conn = None
+    try:
+        conn = get_mysql_connection()
+        cur = conn.cursor()
+        cur.execute("DELETE FROM officer_alerts WHERE status = 'Resolved'")
+        conn.commit()
+        return {"status": "success", "db": "MySQL", "deleted": cur.rowcount}
+    except MySQLError as exc:
+        raise HTTPException(status_code=503, detail=f"MySQL delete failed ({exc.msg}).")
+    finally:
+        if conn and conn.is_connected():
+            conn.close()
 
 
 @app.get("/api/hotspots")
